@@ -1,0 +1,254 @@
+#include <WiFi.h>
+#include <WiFiClientSecure.h>
+#include <PubSubClient.h>
+
+// WiFi credentials
+const char* ssid = ";
+const char* password = "";
+
+// HiveMQ Cloud credentials
+const char* mqtt_server = ""
+const int mqtt_port = 8883;
+const char* mqtt_username = "";
+const char* mqtt_password = "";
+
+// Topics
+const char* topic_pub = "esp32/test";
+const char* topic_sub = "esp32/command";
+const char* topic_switch = "esp32/switch";
+const char* topic_pot = "esp32/potentiometer";
+
+// ISRG Root X1 certificate
+const char* root_ca = R"EOF(
+
+)EOF";
+WiFiClientSecure espClient;
+PubSubClient client(espClient);
+
+// PWM LED configuration
+const int ledPin = 15;
+const int switchPin = 4;
+const int potPin = 34;
+int currentBrightness = 0;
+
+// Previous states for change detection
+int lastSwitchState = -1;
+int lastPotValue = -1;
+
+void setup_wifi() {
+  delay(10);
+  Serial.println();
+  Serial.print("Connecting to ");
+  Serial.println(ssid);
+
+  WiFi.begin(ssid, password);
+
+  while (WiFi.status() != WL_CONNECTED) {
+    delay(500);
+    Serial.print(".");
+  }
+
+  Serial.println("");
+  Serial.println("WiFi connected");
+  Serial.println("IP address: ");
+  Serial.println(WiFi.localIP());
+}
+
+// Callback function - Called when a message is received
+void callback(char* topic, byte* payload, unsigned int length) {
+  Serial.println("\n--- Message Received ---");
+  Serial.print("Topic: ");
+  Serial.println(topic);
+  Serial.print("Length: ");
+  Serial.println(length);
+  Serial.print("Message: ");
+  
+  // Convert payload to string
+  String message = "";
+  for (int i = 0; i < length; i++) {
+    message += (char)payload[i];
+  }
+  Serial.println(message);
+  Serial.println("------------------------\n");
+  
+  // Process the message
+  processMessage(message);
+}
+
+// Function to process received messages
+void processMessage(String message) {
+  message.trim();
+  message.toLowerCase();
+  
+  if (message == "led on" || message == "on") {
+    currentBrightness = 255;
+    analogWrite(ledPin, currentBrightness);
+    Serial.println("LED turned ON (255)");
+    client.publish(topic_pub, "LED is now ON at full brightness");
+    
+  } else if (message == "led off" || message == "off") {
+    currentBrightness = 0;
+    analogWrite(ledPin, currentBrightness);
+    Serial.println("LED turned OFF");
+    client.publish(topic_pub, "LED is now OFF");
+    
+  } else if (message.startsWith("brightness ") || message.startsWith("pwm ")) {
+    int spaceIndex = message.indexOf(' ');
+    String valueStr = message.substring(spaceIndex + 1);
+    int brightness = valueStr.toInt();
+    
+    brightness = constrain(brightness, 0, 255);
+    currentBrightness = brightness;
+    analogWrite(ledPin, currentBrightness);
+    
+    String response = "LED brightness set to: " + String(brightness);
+    Serial.println(response);
+    client.publish(topic_pub, response.c_str());
+    
+  } else if (message.startsWith("fade ")) {
+    int spaceIndex = message.indexOf(' ');
+    String valueStr = message.substring(spaceIndex + 1);
+    int targetBrightness = constrain(valueStr.toInt(), 0, 255);
+    
+    int step = (targetBrightness > currentBrightness) ? 1 : -1;
+    while (currentBrightness != targetBrightness) {
+      currentBrightness += step;
+      analogWrite(ledPin, currentBrightness);
+      delay(10);
+    }
+    
+    String response = "LED faded to: " + String(targetBrightness);
+    Serial.println(response);
+    client.publish(topic_pub, response.c_str());
+    
+  } else if (message == "status") {
+    int switchState = digitalRead(switchPin);
+    int potValue = analogRead(potPin);
+    int potBrightness = map(potValue, 0, 4095, 0, 255);
+    String status = "ESP32 Status: WiFi=" + String(WiFi.RSSI()) + "dBm, Uptime=" + 
+                    String(millis()/1000) + "s, LED=" + String(currentBrightness) +
+                    ", Switch=" + String(switchState == HIGH ? "ON" : "OFF") +
+                    ", POT=" + String(potValue) + " (" + String(potBrightness) + ")";
+    client.publish(topic_pub, status.c_str());
+    Serial.println("Status sent");
+    
+  } else if (message == "restart") {
+    client.publish(topic_pub, "Restarting ESP32...");
+    delay(1000);
+    ESP.restart();
+    
+  } else if (message.startsWith("echo ")) {
+    String echoMsg = message.substring(5);
+    client.publish(topic_pub, echoMsg.c_str());
+    
+  } else {
+    String response = "Unknown command: " + message;
+    client.publish(topic_pub, response.c_str());
+    Serial.println("Unknown command received");
+  }
+}
+
+void reconnect() {
+  while (!client.connected()) {
+    Serial.print("Attempting MQTT connection...");
+    
+    String clientId = "ESP32Client-";
+    clientId += String(random(0xffff), HEX);
+    
+    if (client.connect(clientId.c_str(), mqtt_username, mqtt_password)) {
+      Serial.println("connected");
+      
+      if (client.subscribe(topic_sub)) {
+        Serial.print("Successfully subscribed to: ");
+        Serial.println(topic_sub);
+      } else {
+        Serial.println("Failed to subscribe");
+      }
+      
+      client.publish(topic_pub, "ESP32 connected and ready");
+      
+    } else {
+      Serial.print("failed, rc=");
+      Serial.print(client.state());
+      Serial.println(" try again in 5 seconds");
+      delay(5000);
+    }
+  }
+}
+
+// Function to read and publish sensor data
+void publishSensorData() {
+  // Read switch state
+  int switchState = digitalRead(switchPin);
+  
+  // Read potentiometer value
+  int potValue = analogRead(potPin);
+  int potBrightness = map(potValue, 0, 4095, 0, 255);
+  
+  // Publish switch state if changed
+  if (switchState != lastSwitchState) {
+    String switchMsg = String(switchState == HIGH ? "1" : "0");
+    client.publish(topic_switch, switchMsg.c_str());
+    Serial.print("Switch published: ");
+    Serial.println(switchState == HIGH ? "ON (1)" : "OFF (0)");
+    lastSwitchState = switchState;
+  }
+  
+  // Publish potentiometer value if changed significantly (threshold of 50 to avoid noise)
+  if (abs(potValue - lastPotValue) > 50) {
+    String potMsg = "{\"raw\":" + String(potValue) + ",\"pwm\":" + String(potBrightness) + "}";
+    client.publish(topic_pot, potMsg.c_str());
+    Serial.print("Potentiometer published: RAW=");
+    Serial.print(potValue);
+    Serial.print(", PWM=");
+    Serial.println(potBrightness);
+    lastPotValue = potValue;
+  }
+}
+
+void setup() {
+  Serial.begin(115200);
+  
+  // Configure pins
+  pinMode(ledPin, OUTPUT);
+  pinMode(switchPin, INPUT_PULLUP);
+  pinMode(potPin, INPUT);
+  analogWrite(ledPin, 0);
+  
+  setup_wifi();
+  
+  espClient.setCACert(root_ca);
+  
+  client.setServer(mqtt_server, mqtt_port);
+  client.setCallback(callback);
+  client.setBufferSize(512);
+  
+  Serial.println("\n=== ESP32 MQTT PWM LED Control Ready ===");
+  Serial.print("Listening on topic: ");
+  Serial.println(topic_sub);
+  Serial.print("Publishing switch to: ");
+  Serial.println(topic_switch);
+  Serial.print("Publishing potentiometer to: ");
+  Serial.println(topic_pot);
+  Serial.println("Commands: on, off, brightness [0-255], pwm [0-255], fade [0-255]");
+  Serial.println("=========================================\n");
+}
+
+void loop() {
+  if (!client.connected()) {
+    reconnect();
+  }
+  client.loop();
+  
+  // Publish sensor data
+  publishSensorData();
+  
+  // Optional: Heartbeat
+  static unsigned long lastHeartbeat = 0;
+  if (millis() - lastHeartbeat > 60000) {
+    lastHeartbeat = millis();
+    client.publish(topic_pub, "heartbeat");
+  }
+  
+  delay(100); // Small delay to avoid flooding
+}
